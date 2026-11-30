@@ -1,27 +1,63 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import sqlite3
 import threading
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from cuecal import db, paths, stats
 from cuecal.lock import SingleInstanceLock
-from cuecal.stats import MessageCounts, StatsError, StatsSnapshot
+from cuecal.stats import MessageCounts, PendingCounts, StatsError, StatsSnapshot
 
 NOW = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
 
 
-def _make_db(path):
+LATEST = len(db.MIGRATIONS)
+
+
+def _make_db(path, version=LATEST):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as conn:
-        for target, script in enumerate(db.MIGRATIONS, start=1):
+        for target, script in enumerate(db.MIGRATIONS[:version], start=1):
             conn.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {target};\nCOMMIT;")
     return path
+
+
+def _insert(path, table, rows):
+    with closing(sqlite3.connect(path)) as conn:
+        for row in rows:
+            columns = ", ".join(row)
+            marks = ", ".join("?" for _ in row)
+            conn.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(row.values()))
+        conn.commit()
+
+
+def _text(moment):
+    return moment if isinstance(moment, str) else _stamp(moment)
+
+
+def _pending_row(key, created_at, **extra):
+    return {
+        "source": "gmail",
+        "message_id": key,
+        "candidate_json": "{}",
+        "created_at": _text(created_at),
+        **extra,
+    }
+
+
+def _near_miss_row(key, created_at):
+    return {"source": "slack", "message_id": key, "created_at": _text(created_at)}
+
+
+def _run_row(started_at):
+    return {"started_at": started_at, "status": "ok"}
 
 
 def _stamp(moment):
@@ -367,7 +403,8 @@ def test_zero_byte_db_is_an_empty_db_with_messages_missing(tmp_path):
     assert result.no_state_db is False
     assert result.schema_version == 0
     assert result.messages is None
-    assert result.reasons == {"messages": "missing table seen_message"}
+    assert result.reasons["messages"] == "missing table seen_message"
+    assert result.runs is None
     assert path.stat().st_size == 0
 
 
@@ -380,4 +417,214 @@ def test_missing_column_makes_messages_none_with_its_reason(tmp_path):
     result = stats.snapshot(7, db_path=path)
 
     assert result.messages is None
-    assert result.reasons == {"messages": "missing column seen_message.seen_at"}
+    assert result.reasons["messages"] == "missing column seen_message.seen_at"
+
+
+ZERO_PENDING = PendingCounts(
+    total=0, pending=0, approved=0, rejected=0, reconciled=0, other=0, counted_by="queued_at"
+)
+
+
+def test_missing_db_reports_every_new_figure_as_zero(tmp_path):
+    result = stats.snapshot(7, db_path=tmp_path / "missing" / "state.db")
+
+    assert result.candidates == 0
+    assert result.sink_conflicts == 0
+    assert result.near_misses == 0
+    assert result.runs == 0
+    assert result.pending == ZERO_PENDING
+
+
+def _fill_every_read_table(path, version):
+    recent = NOW - timedelta(days=1)
+    _add_seen(path, [("gmail", "m1", _stamp(recent))])
+    _insert(path, "service_run", [_run_row(recent.isoformat())])
+    status = {"status": "approved", "reason": "tier 0 pending (x)"} if version >= 3 else {}
+    sink_row = {**_pending_row("s1", recent), "source": "sink:zoho"}
+    _insert(path, "pending", [_pending_row("p1", recent, **status), sink_row])
+    if version >= 4:
+        _insert(path, "near_miss", [_near_miss_row("n1", recent)])
+
+
+def test_v6_db_reports_only_candidates_missing(tmp_path):
+    path = _make_db(tmp_path / "state.db", version=6)
+    _fill_every_read_table(path, 6)
+
+    result = stats.snapshot(7, db_path=path, now=NOW)
+
+    assert result.candidates is None
+    assert result.reasons == {"candidates": "missing table extraction_telemetry"}
+    assert result.messages.total == 1
+    assert result.pending == PendingCounts(
+        total=1, pending=0, approved=1, rejected=0, reconciled=0, other=0
+    )
+    assert result.sink_conflicts == 1
+    assert result.near_misses == 1
+    assert result.runs == 1
+
+
+def test_v2_db_reports_each_figure_missing_a_table_or_column_as_none(tmp_path):
+    path = _make_db(tmp_path / "state.db", version=2)
+    _fill_every_read_table(path, 2)
+
+    result = stats.snapshot(7, db_path=path, now=NOW)
+
+    assert result.reasons == {
+        "candidates": "missing table extraction_telemetry, missing column pending.reason",
+        "near_misses": "missing table near_miss",
+        "pending": "missing column pending.status",
+    }
+    assert result.candidates is None
+    assert result.near_misses is None
+    assert result.pending is None
+    assert result.messages.total == 1
+    assert result.sink_conflicts == 1
+    assert result.runs == 1
+
+
+def test_runs_count_isoformat_started_at_on_both_window_edges_inclusively(tmp_path):
+    path = _make_db(tmp_path / "state.db")
+    start = NOW - timedelta(days=7)
+    edges = [start - timedelta(seconds=1), start, NOW, NOW + timedelta(seconds=1)]
+    _insert(path, "service_run", [_run_row(moment.isoformat()) for moment in edges])
+    assert edges[0].isoformat().endswith("+00:00")
+
+    assert stats.snapshot(7, db_path=path, now=NOW).runs == 2
+
+
+def test_candidates_count_non_tier0_telemetry_and_tier0_pending_by_exact_reason(tmp_path):
+    path = _make_db(tmp_path / "state.db")
+    recent = NOW - timedelta(days=1)
+    _insert(
+        path,
+        "extraction_telemetry",
+        [
+            {"source": "gmail", "message_id": f"t{i}", "tier": tier, "created_at": _stamp(recent)}
+            for i, tier in enumerate(["local", "regex", "tier0"])
+        ],
+    )
+    _insert(
+        path,
+        "pending",
+        [
+            _pending_row(
+                "p1", recent, reason="tier 0 pending (new_invite 0.71)", status="approved"
+            ),
+            _pending_row("p2", recent, reason="Tier 0 Pending (x)"),
+            _pending_row("p3", recent, reason="low confidence (0.40 < 0.80)"),
+            {**_pending_row("s1", recent, reason="tier 0 pending (x)"), "source": "sink:zoho"},
+        ],
+    )
+
+    assert stats.snapshot(7, db_path=path, now=NOW).candidates == 3
+
+
+def test_pending_counts_queued_rows_by_status_with_unknown_statuses_in_other(tmp_path):
+    path = _make_db(tmp_path / "state.db")
+    recent = NOW - timedelta(days=1)
+    statuses = ["pending", "pending", "approved", "rejected", "reconciled", "archived"]
+    _insert(
+        path,
+        "pending",
+        [_pending_row(f"p{i}", recent, status=status) for i, status in enumerate(statuses)]
+        + [
+            {**_pending_row("s1", recent), "source": "sink:zoho"},
+            _pending_row("old", NOW - timedelta(days=10), status="approved"),
+        ],
+    )
+
+    assert stats.snapshot(7, db_path=path, now=NOW).pending == PendingCounts(
+        total=6, pending=2, approved=1, rejected=1, reconciled=1, other=1, counted_by="queued_at"
+    )
+
+
+def test_sink_conflicts_match_the_prefix_case_sensitively_and_near_misses_use_the_window(
+    tmp_path,
+):
+    path = _make_db(tmp_path / "state.db")
+    recent, old = NOW - timedelta(days=1), NOW - timedelta(days=10)
+    _insert(
+        path,
+        "pending",
+        [
+            {**_pending_row(key, moment), "source": source}
+            for key, moment, source in [
+                ("s1", recent, "sink:zoho"),
+                ("s2", recent, "sink:zoho"),
+                ("s3", recent, "Sink:zoho"),
+                ("s4", old, "sink:zoho"),
+            ]
+        ],
+    )
+    _insert(
+        path,
+        "near_miss",
+        [_near_miss_row("n1", recent), _near_miss_row("n2", recent), _near_miss_row("n3", old)],
+    )
+
+    result = stats.snapshot(7, db_path=path, now=NOW)
+
+    assert result.sink_conflicts == 2
+    assert result.near_misses == 2
+
+
+def test_current_db_with_only_old_rows_reports_every_figure_as_zero(tmp_path):
+    path = _make_db(tmp_path / "state.db")
+    old = NOW - timedelta(days=41)
+    _add_seen(path, [("gmail", "m1", _stamp(old))])
+    _insert(
+        path,
+        "extraction_telemetry",
+        [{"source": "gmail", "message_id": "t1", "tier": "local", "created_at": _stamp(old)}],
+    )
+    _insert(
+        path,
+        "pending",
+        [
+            _pending_row("p1", old, reason="tier 0 pending (x)"),
+            {**_pending_row("s1", old), "source": "sink:zoho"},
+        ],
+    )
+    _insert(path, "near_miss", [_near_miss_row("n1", old)])
+    _insert(path, "service_run", [_run_row(old.isoformat())])
+
+    result = stats.snapshot(30, db_path=path, now=NOW)
+
+    assert result.no_state_db is False
+    assert result.reasons == {}
+    assert result.messages.total == 0
+    assert result.candidates == 0
+    assert result.pending == ZERO_PENDING
+    assert result.sink_conflicts == 0
+    assert result.near_misses == 0
+    assert result.runs == 0
+
+
+def test_rows_whose_created_at_is_not_a_date_are_not_counted(tmp_path):
+    path = _make_db(tmp_path / "state.db")
+    recent = NOW - timedelta(days=1)
+    _insert(path, "pending", [_pending_row("bad", "not a date"), _pending_row("ok", recent)])
+    _insert(path, "near_miss", [_near_miss_row("bad", "not a date"), _near_miss_row("ok", recent)])
+
+    result = stats.snapshot(7, db_path=path, now=NOW)
+
+    assert result.pending.total == 1
+    assert result.near_misses == 1
+
+
+def test_stats_imports_nothing_that_reaches_network_keyring_llm_lock_or_sinks():
+    tree = ast.parse(Path(stats.__file__).read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            imported.add(module)
+            imported |= {f"{module}.{alias.name}" for alias in node.names}
+    banned = ("requests", "keyring", "socket", "cuecal.secrets", "cuecal.extract", "cuecal.lock")
+    banned += ("cuecal.sinks",)
+
+    assert not [
+        name for name in imported for ban in banned if name == ban or name.startswith(ban + ".")
+    ]
