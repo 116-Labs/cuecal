@@ -3,21 +3,55 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from cuecal import db, paths
 
 BUSY_TIMEOUT_SECONDS = 5.0
 
-_MESSAGES_READS: dict[str, tuple[str, ...]] = {"seen_message": ("seen_at", "source")}
+_Reads = dict[str, tuple[str, ...]]
+_Window = dict[str, str]
+
+_MESSAGES_READS: _Reads = {"seen_message": ("seen_at", "source")}
+_CANDIDATES_READS: _Reads = {
+    "extraction_telemetry": ("tier", "created_at"),
+    "pending": ("source", "reason", "created_at"),
+}
+_PENDING_READS: _Reads = {"pending": ("source", "status", "created_at")}
+_SINK_CONFLICTS_READS: _Reads = {"pending": ("source", "created_at")}
+_NEAR_MISSES_READS: _Reads = {"near_miss": ("created_at",)}
+_RUNS_READS: _Reads = {"service_run": ("started_at",)}
+
+# substr, never LIKE: LIKE ignores ASCII case, and these prefixes are case-sensitive (#193 D17).
+_SINK_ROW = "substr(source, 1, 5) = 'sink:'"
+_QUEUED_ROW = "substr(source, 1, 5) <> 'sink:'"
+_TIER0_PENDING_REASON = "substr(reason, 1, 14) = 'tier 0 pending'"
 
 
 @dataclass(frozen=True)
 class MessageCounts:
     total: int
     by_source: dict[str, int]
+
+
+@dataclass(frozen=True)
+class PendingCounts:
+    """Queued items by current status, counted on the day they were queued.
+
+    `other` holds any status beyond the four cuecal writes, so `total` is the sum of the buckets.
+    """
+
+    total: int
+    pending: int
+    approved: int
+    rejected: int
+    reconciled: int
+    other: int
+    counted_by: str = "queued_at"
 
 
 @dataclass(frozen=True)
@@ -28,6 +62,11 @@ class StatsSnapshot:
     no_state_db: bool
     schema_version: int | None
     messages: MessageCounts | None
+    candidates: int | None
+    pending: PendingCounts | None
+    sink_conflicts: int | None
+    near_misses: int | None
+    runs: int | None
     reasons: dict[str, str]
 
 
@@ -78,12 +117,21 @@ def snapshot(
             # Read after the shared lock is held, so no visible row is newer than `end`.
             start, end = _window(days, datetime.now(UTC))
         reasons: dict[str, str] = {}
-        messages = None
-        missing = _missing_reason(conn, _MESSAGES_READS)
-        if missing:
-            reasons["messages"] = missing
-        else:
-            messages = _count_messages(conn, start, end)
+        window = {"start": _sql_time(start), "end": _sql_time(end)}
+
+        def measure(name: str, reads: _Reads, count: Callable[[sqlite3.Connection, _Window], Any]):
+            missing = _missing_reason(conn, reads)
+            if missing:
+                reasons[name] = missing
+                return None
+            return count(conn, window)
+
+        messages = measure("messages", _MESSAGES_READS, _count_messages)
+        candidates = measure("candidates", _CANDIDATES_READS, _count_candidates)
+        pending = measure("pending", _PENDING_READS, _count_pending)
+        sink_conflicts = measure("sink_conflicts", _SINK_CONFLICTS_READS, _count_sink_conflicts)
+        near_misses = measure("near_misses", _NEAR_MISSES_READS, _count_near_misses)
+        runs = measure("runs", _RUNS_READS, _count_runs)
         conn.execute("COMMIT")
     except sqlite3.Error as exc:
         if _vanished(exc, path):
@@ -99,6 +147,11 @@ def snapshot(
         no_state_db=False,
         schema_version=version,
         messages=messages,
+        candidates=candidates,
+        pending=pending,
+        sink_conflicts=sink_conflicts,
+        near_misses=near_misses,
+        runs=runs,
         reasons=reasons,
     )
 
@@ -124,6 +177,11 @@ def _no_state_db(days: int, start: datetime, end: datetime) -> StatsSnapshot:
         no_state_db=True,
         schema_version=None,
         messages=MessageCounts(total=0, by_source={}),
+        candidates=0,
+        pending=PendingCounts(total=0, pending=0, approved=0, rejected=0, reconciled=0, other=0),
+        sink_conflicts=0,
+        near_misses=0,
+        runs=0,
         reasons={},
     )
 
@@ -144,14 +202,80 @@ def _missing_reason(conn: sqlite3.Connection, reads: dict[str, tuple[str, ...]])
     return ", ".join(pieces) or None
 
 
-def _count_messages(conn: sqlite3.Connection, start: datetime, end: datetime) -> MessageCounts:
+def _in_window(column: str) -> str:
+    # datetime() normalises CURRENT_TIMESTAMP and isoformat text alike, and turns text that is
+    # not a date into NULL, which no window matches (#193 D9).
+    return f"datetime({column}) BETWEEN :start AND :end"
+
+
+def _count(conn: sqlite3.Connection, sql: str, window: _Window) -> int:
+    return conn.execute(sql, window).fetchone()[0]
+
+
+def _count_messages(conn: sqlite3.Connection, window: _Window) -> MessageCounts:
     rows = conn.execute(
         "SELECT source, COUNT(*) FROM seen_message "
-        "WHERE datetime(seen_at) BETWEEN :start AND :end GROUP BY source ORDER BY source",
-        {"start": _sql_time(start), "end": _sql_time(end)},
+        f"WHERE {_in_window('seen_at')} GROUP BY source ORDER BY source",
+        window,
     ).fetchall()
     by_source = {source: count for source, count in rows}
     return MessageCounts(total=sum(by_source.values()), by_source=by_source)
+
+
+def _count_candidates(conn: sqlite3.Connection, window: _Window) -> int:
+    # One telemetry row per escalated candidate; the Tier 0 pending route skips the escalator,
+    # so the two sets never overlap (#193 D8).
+    extracted = _count(
+        conn,
+        "SELECT COUNT(*) FROM extraction_telemetry "
+        f"WHERE tier <> 'tier0' AND {_in_window('created_at')}",
+        window,
+    )
+    queued = _count(
+        conn,
+        f"SELECT COUNT(*) FROM pending WHERE {_QUEUED_ROW} AND {_TIER0_PENDING_REASON} "
+        f"AND {_in_window('created_at')}",
+        window,
+    )
+    return extracted + queued
+
+
+def _count_pending(conn: sqlite3.Connection, window: _Window) -> PendingCounts:
+    total, pending, approved, rejected, reconciled = conn.execute(
+        "SELECT COUNT(*), "
+        "COALESCE(SUM(status = 'pending'), 0), COALESCE(SUM(status = 'approved'), 0), "
+        "COALESCE(SUM(status = 'rejected'), 0), COALESCE(SUM(status = 'reconciled'), 0) "
+        f"FROM pending WHERE {_QUEUED_ROW} AND {_in_window('created_at')}",
+        window,
+    ).fetchone()
+    return PendingCounts(
+        total=total,
+        pending=pending,
+        approved=approved,
+        rejected=rejected,
+        reconciled=reconciled,
+        other=total - pending - approved - rejected - reconciled,
+    )
+
+
+def _count_sink_conflicts(conn: sqlite3.Connection, window: _Window) -> int:
+    return _count(
+        conn,
+        f"SELECT COUNT(*) FROM pending WHERE {_SINK_ROW} AND {_in_window('created_at')}",
+        window,
+    )
+
+
+def _count_near_misses(conn: sqlite3.Connection, window: _Window) -> int:
+    return _count(
+        conn, f"SELECT COUNT(*) FROM near_miss WHERE {_in_window('created_at')}", window
+    )
+
+
+def _count_runs(conn: sqlite3.Connection, window: _Window) -> int:
+    return _count(
+        conn, f"SELECT COUNT(*) FROM service_run WHERE {_in_window('started_at')}", window
+    )
 
 
 def _sql_time(moment: datetime) -> str:
