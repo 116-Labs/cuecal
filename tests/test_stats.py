@@ -118,6 +118,27 @@ def test_db_vanishing_before_open_returns_zeros_and_creates_nothing(tmp_path, mo
     assert list(path.parent.iterdir()) == []
 
 
+def test_existing_db_that_cannot_be_opened_raises_naming_the_path_not_zeros(
+    tmp_path, monkeypatch
+):
+    path = _make_db(tmp_path / "state.db")
+    before = path.read_bytes()
+    refusal = sqlite3.OperationalError("unable to open database file")
+    refusal.sqlite_errorname = "SQLITE_CANTOPEN"
+
+    def connect(*args, **kwargs):
+        raise refusal
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+
+    with pytest.raises(StatsError) as excinfo:
+        stats.snapshot(7, db_path=path)
+
+    assert str(path) in str(excinfo.value)
+    assert excinfo.value.__cause__ is refusal
+    assert path.read_bytes() == before
+
+
 def test_newer_schema_raises_before_any_data_query(tmp_path, monkeypatch):
     path = _make_db(tmp_path / "state.db")
     with closing(sqlite3.connect(path)) as conn:
