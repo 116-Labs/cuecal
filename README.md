@@ -1,5 +1,8 @@
 # CueCal
 
+> [!WARNING]
+> **CueCal is no longer maintained.** Development stopped in December 2026 and this repository is archived. It gets no fixes, including security fixes, and its dependencies are not updated. Do not install it for real use. If you installed it, run `cuecal service uninstall`, remove CueCal's access to your Google account (Google Account → Security → Third-party apps), and revoke any Slack, Cloudflare or LLM tokens you created for it.
+
 Local-first agent that finds meeting invites buried in chat and email (Gmail, Slack, Zoho, any MCP source) and puts them on your calendar. Deterministic parsing does most of the work; an optional small local model and, only on escalation, a paid LLM fill in what parsing can't.
 
 > **Status: pre-alpha (v0.1.1).** `cuecal run` works end to end with the deterministic extractor (Tiers 0–1): the Gmail, Slack and Zoho (MCP) sources, the Google Calendar sink, the pending queue and the background service have landed. The LLM tiers (2–3) are built and off until configured; the Tier 2 model choice is still open ([#121](https://github.com/116-Labs/cuecal/issues/121)). `cuecal auth google` signs in to Google Calendar; Gmail sign-in is not built yet. See [Status](#status).
